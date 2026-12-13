@@ -36,26 +36,31 @@ class TaskManager:
             self._events.append({"id": len(self._events), "kind": kind, "payload": payload})
             self._lock.notify_all()
 
-    def events_after(self, cursor: int, timeout: float = 15) -> tuple[list[dict[str, Any]], bool]:
+    def events_after(self, cursor: int, timeout: float = 15, *, run_id: str | None = None) -> tuple[list[dict[str, Any]], bool]:
         with self._lock:
-            if len(self._events) <= cursor and self._state and self._state["status"] in {"starting", "running", "stopping"}:
+            if run_id is not None and (not self._state or self._state["id"] != run_id):
+                raise ValueError("任务不存在")
+            events = self._events
+            if len(events) <= cursor and self._state and self._state["status"] in {"starting", "running", "stopping"}:
                 self._lock.wait(timeout)
-            return self._events[cursor:], bool(self._state and self._state["status"] in {"succeeded", "succeeded_with_issues", "failed", "stopped"})
+            done = events is not self._events or bool(self._state and self._state["status"] in {"succeeded", "failed", "stopped"})
+            return events[cursor:], done
 
     def start(self, request: dict[str, Any]) -> dict[str, Any]:
-        executable, args, config = build_command(request)
         with self._lock:
             if self._state and self._state["status"] in {"starting", "running", "stopping"}:
                 raise RuntimeError("已有任务正在运行")
+            executable, args, config = build_command(request)
             run_id = uuid.uuid4().hex
             tool_id = str(request["tool_id"])
             self._state = {"id": run_id, "tool_id": tool_id, "status": "starting", "started_at": datetime.now().isoformat(timespec="seconds"), "exit_code": None, "result_dir": None, "config": config}
             self._events = []
             self._stopping = False
-        self._emit("state", self.state())
+            initial = dict(self._state)
+            self._emit("state", initial)
         worker = threading.Thread(target=self._run, args=(run_id, executable, args), daemon=True)
         worker.start()
-        return self.state() or {}
+        return initial
 
     def _run(self, run_id: str, executable: str, args: list[str]) -> None:
         log_dir = STATE_DIR / "logs"
@@ -68,7 +73,7 @@ class TaskManager:
             log_file.write_text(f"$ {command_display}\n", encoding="utf-8")
             kwargs: dict[str, Any] = {"cwd": ROOT, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "bufsize": 0}
             if os.name == "nt":
-                kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+                kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
             else:
                 kwargs["start_new_session"] = True
             environment = build_tool_environment(executable, ROOT)
@@ -126,8 +131,6 @@ class TaskManager:
                     status = "stopped"
                 elif exit_code == 0:
                     status = "succeeded"
-                elif exit_code == 1 and self._completed_with_issues(self._state["tool_id"], log_file):
-                    status = "succeeded_with_issues"
                 else:
                     status = "failed"
                 self._state["status"] = status
@@ -136,16 +139,17 @@ class TaskManager:
             else:
                 return
             self._process = None
-        try:
-            issue_label = "检查完成（有问题）"
-            add_history({"id": run_id, "time": datetime.now().strftime("%Y-%m-%d %H:%M"), "task": final["tool_id"], "status": {"succeeded": "成功", "succeeded_with_issues": issue_label, "failed": "失败", "stopped": "已停止"}[final["status"]], "config": final["config"] or "默认配置", "exit_code": exit_code, "result_dir": final["result_dir"], "log_path": final["log_path"]})
-        except OSError as exc:
-            self._emit("log", f"任务记录写入失败：{exc}\n")
-        self._emit("state", final)
-
-    @staticmethod
-    def _completed_with_issues(tool_id: str, log_file: Path) -> bool:
-        return False
+            try:
+                labels = {"succeeded": "成功", "failed": "失败", "stopped": "已停止"}
+                add_history({
+                    "id": run_id, "time": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    "task": final["tool_id"], "status": labels[status],
+                    "config": final["config"] or "默认配置", "exit_code": exit_code,
+                    "result_dir": final["result_dir"], "log_path": final["log_path"],
+                })
+            except OSError as exc:
+                self._emit("log", f"任务记录写入失败：{exc}\n")
+            self._emit("state", final)
 
     def _capture_result(self, buffer: str) -> str:
         lines = buffer.splitlines(keepends=True)
@@ -186,7 +190,7 @@ class TaskManager:
                 return
             self._stopping = True
             self._state["status"] = "stopping"
-        self._emit("state", self.state())
+            self._emit("state", dict(self._state))
         if process:
             self._terminate_process(process)
 
@@ -195,7 +199,10 @@ class TaskManager:
         if process.poll() is not None:
             return
         if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"], check=False,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
+            )
         else:
             try:
                 os.killpg(process.pid, signal.SIGTERM)

@@ -20,7 +20,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from vtools_ui import __version__
 
-from .catalog import ROOT, APP, public_catalog
+from .catalog import APP, public_catalog
 from .core import (
     IMAGE_SUFFIXES, TEXT_SUFFIXES, STATE_DIR, clear_history, environments, flatten_config, history, list_results,
     load_config, parse_yaml, patch_config, preview_text, project_path, read_settings,
@@ -133,11 +133,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._json({"state": self.server.manager.state()})
         elif path == "/api/runs/events":
             run_id = self._first(query, "id")
-            current = self.server.manager.state()
-            if not current or current["id"] != run_id:
-                raise ValueError("任务不存在")
             cursor = max(0, int(self._first(query, "cursor", "0")))
-            events, done = self.server.manager.events_after(cursor)
+            events, done = self.server.manager.events_after(cursor, run_id=run_id)
             self._json({"events": events, "cursor": cursor + len(events), "done": done})
         elif path == "/api/results":
             raw = self._first(query, "root", str(self.server.results_root))
@@ -339,7 +336,8 @@ def run(argv: list[str] | None = None) -> int:
         else:
             import webview
             clipboard_writer = None
-            if sys.platform.startswith("linux"):
+            use_qt = sys.platform.startswith(("win32", "linux"))
+            if use_qt:
                 from .clipboard import create_qt_clipboard_writer
                 clipboard_writer = create_qt_clipboard_writer()
             bridge = DesktopBridge(clipboard_writer)
@@ -350,7 +348,7 @@ def run(argv: list[str] | None = None) -> int:
             bridge.window = window
             window.events.shown += lambda: print("v_compression 窗口已显示。", flush=True)
             window.events.closed += manager.close
-            webview.start(gui="qt" if sys.platform.startswith("linux") else None)
+            webview.start(gui="qt" if use_qt else None)
             if not window.events.shown.is_set():
                 raise RuntimeError("桌面窗口未能显示，请检查 Qt/WebView 图形环境；也可使用 --browser 预览")
             print("v_compression 窗口已关闭。", flush=True)

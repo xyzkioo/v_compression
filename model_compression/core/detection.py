@@ -4,13 +4,13 @@ from __future__ import annotations
 from pathlib import Path
 import copy
 import math
-import os
 import shutil
 import statistics
 import time
 from typing import Any, Callable, Mapping, TypeVar
 
 from .detection_adapter import DetectionAdapter
+from .metrics import within_map_drop
 from .model_runtime import parameter_metrics, resolve_device
 from .provenance import artifact_info
 from .pruning_methods import normalize_structured_method
@@ -22,21 +22,10 @@ from ..modules.structured import build_structured_detector, finetune_structured_
 _T = TypeVar('_T')
 
 
-def _cuda_device(torch: Any, value: Any) -> Any:
-    text = str(value or 'auto').strip().lower()
-    if text == 'auto':
-        return torch.device('cuda', torch.cuda.current_device())
-    if text.isdigit():
-        text = f'cuda:{text}'
-    return torch.device(text)
-
-
 def _cuda_memory_note(*, include_peak: bool = False, device_value: Any = 'auto') -> str:
     try:
         import torch
-        if not torch.cuda.is_available():
-            return ''
-        device = _cuda_device(torch, device_value)
+        device = resolve_device(device_value)
         if device.type != 'cuda':
             return ''
         free, total = torch.cuda.mem_get_info(device)
@@ -56,8 +45,8 @@ def _cuda_memory_note(*, include_peak: bool = False, device_value: Any = 'auto')
 def _structured_stage(name: str, action: Callable[[], _T], *, device_value: Any = 'auto') -> _T:
     try:
         import torch
-        device = _cuda_device(torch, device_value)
-        if torch.cuda.is_available() and device.type == 'cuda':
+        device = resolve_device(device_value)
+        if device.type == 'cuda':
             torch.cuda.reset_peak_memory_stats(device)
     except (ImportError, RuntimeError, AssertionError):
         pass
@@ -66,7 +55,7 @@ def _structured_stage(name: str, action: Callable[[], _T], *, device_value: Any 
         result = action()
     except Exception as exc:
         detail = str(exc)
-        if 'out of memory' in detail.lower() or 'cuda error: out of memory' in detail.lower():
+        if 'out of memory' in detail.lower():
             detail += '；可降低评估 batch_size、输入尺寸、微调 batch_size 或改用 CPU/更大显存设备'
         raise RuntimeError(f'结构化剪枝阶段「{name}」失败{_cuda_memory_note(include_peak=True, device_value=device_value)}：{detail}') from exc
     print(f'[结构化剪枝] 完成：{name}{_cuda_memory_note(include_peak=True, device_value=device_value)}', flush=True)
@@ -74,13 +63,9 @@ def _structured_stage(name: str, action: Callable[[], _T], *, device_value: Any 
 
 
 def _warn_structured_memory(config: Mapping[str, Any]) -> None:
-    if str(config.get('model', {}).get('device', 'auto')).strip().lower() == 'cpu':
-        return
     try:
         import torch
-        if not torch.cuda.is_available():
-            return
-        device = _cuda_device(torch, config.get('model', {}).get('device', 'auto'))
+        device = resolve_device(config.get('model', {}).get('device', 'auto'))
         if device.type != 'cuda':
             return
         free, total = torch.cuda.mem_get_info(device)
@@ -98,88 +83,74 @@ def _resolved_dataset_root(data_path: Path, raw_root: Any) -> Path:
     return (root if root.is_absolute() else data_path.parent / root).resolve()
 
 
-def _link_or_copy(source: Path, target: Path, *, copy_files: bool = False) -> None:
-    """Mirror a dataset directory into a run directory without editing input."""
+def _label_path(images: Path) -> Path:
+    parts = list(images.parts)
+    for index in reversed(range(len(parts))):
+        if parts[index].lower() == 'images':
+            parts[index] = 'labels'
+            return Path(*parts)
+    raise ValueError(f'仅支持标准 images/labels 数据集布局：{images}')
 
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if source.is_dir():
-        target.mkdir(parents=True, exist_ok=True)
-        for child in source.iterdir():
-            # Existing Ultralytics caches must not be hardlinked into a run:
-            # rebuilding them could otherwise truncate a user's cache inode.
-            if child.is_file() and child.suffix.lower() in {'.cache', '.npy'}:
-                continue
-            _link_or_copy(child, target / child.name, copy_files=copy_files)
-        return
-    if copy_files:
-        shutil.copy2(source, target)
-        return
-    try:
-        # Hardlinks keep the mirror cheap while preserving the shadow path;
-        # Ultralytics then writes its cache beside the hardlinked labels.
-        os.link(source, target)
-    except OSError:
-        shutil.copy2(source, target)
+
+def _copy_image_list(path: Path, images: Path, labels: Path) -> None:
+    directories: dict[Path, int] = {}
+    for line in path.read_text(encoding='utf-8-sig').splitlines():
+        if not line.strip():
+            continue
+        image = (path.parent / line.strip()).resolve()
+        label = _label_path(image.parent) / image.with_suffix('.txt').name
+        folder = str(directories.setdefault(image.parent, len(directories)))
+        (images / folder).mkdir(parents=True, exist_ok=True)
+        (labels / folder).mkdir(parents=True, exist_ok=True)
+        shutil.copy2(image, images / folder / image.name)
+        if label.is_file():  # Background images may have no annotation.
+            shutil.copy2(label, labels / folder / label.name)
+    if not directories:
+        raise ValueError(f'图片列表为空：{path}')
+
+
+def _mirror_split(raw: Mapping[str, Any], root: Path, target: Path, split: str) -> Path:
+    """Use independent files because the loader can repair images in place."""
+    entry = raw.get(split)
+    entries = entry if isinstance(entry, list) else [entry]
+    if not entries or not all(isinstance(item, str) and item.strip() for item in entries):
+        raise ValueError(f'data.yaml 必须指定 {split} 图片目录或图片列表。')
+    destination = target / 'images' / split
+    for index, item in enumerate(entries):
+        source = (root / Path(item).expanduser()).resolve()
+        suffix = Path(split) / str(index) if len(entries) > 1 else Path(split)
+        images, labels = target / 'images' / suffix, target / 'labels' / suffix
+        if images.is_dir() and labels.is_dir():
+            continue
+        if source.is_file() and source.suffix.lower() == '.txt':
+            _copy_image_list(source, images, labels)
+            continue
+        if not source.is_dir():
+            raise ValueError(f'{split} 必须是现有图片目录或 .txt 清单：{source}')
+        annotations = _label_path(source)
+        if not annotations.is_dir():
+            raise FileNotFoundError(f'找不到对应标签目录：{annotations}')
+        if any(target.resolve().is_relative_to(folder.resolve()) for folder in (source, annotations)):
+            raise ValueError(f'运行目录不能位于输入数据目录内：{target}')
+        for src, dst in ((source, images), (annotations, labels)):
+            shutil.copytree(src, dst, ignore=shutil.ignore_patterns('*.cache', '*.npy'))
+    return destination.resolve()
 
 
 def _isolated_validation_data(data_path: Path, run_dir: Path, split: str) -> Path:
-    """Point standard YOLO validation paths at run-local label-cache locations.
+    """Keep validation cache writes in this run and preserve other YAML paths."""
+    import yaml
 
-    Ultralytics stores ``labels.cache`` beside the first label directory. A
-    run-local mirror keeps that generated file out of the user's dataset while
-    retaining the original bytes through hardlinks (or a safe copy fallback).
-    Non-standard layouts are left untouched because their label mapping cannot
-    be inferred safely here.
-    """
-
-    try:
-        import yaml
-    except ImportError:
-        return data_path
-    try:
-        raw = yaml.safe_load(data_path.read_text(encoding="utf-8")) or {}
-    except (OSError, ValueError, yaml.YAMLError):
-        return data_path
+    if split not in {'train', 'val', 'test'}:
+        raise ValueError(f'不支持的验证集划分：{split}')
+    raw = yaml.safe_load(data_path.read_text(encoding='utf-8'))
     if not isinstance(raw, dict):
-        return data_path
-    source = raw.get(split)
-    if not isinstance(source, str) or not source.strip() or any(char in source for char in "[]"):
-        return data_path
-    dataset_root = _resolved_dataset_root(data_path, raw.get("path"))
-    source_path = Path(source).expanduser()
-    source_path = (source_path if source_path.is_absolute() else dataset_root / source_path).resolve()
-    if not source_path.is_dir():
-        return data_path
-    try:
-        relative_source = source_path.relative_to(dataset_root)
-    except ValueError:
-        return data_path
-    relative_parts = relative_source.parts
-    if not relative_parts:
-        return data_path
-    if relative_parts[0].lower() == "images":
-        suffix = Path(*relative_parts[1:])
-        original_labels = dataset_root / "labels" / suffix
-    elif relative_parts[-1].lower() == "images":
-        suffix = Path(*relative_parts[:-1])
-        original_labels = source_path.parent / "labels"
-    else:
-        return data_path
-    if not original_labels.is_dir():
-        return data_path
-    mirror_root = run_dir / "_input" / "dataset"
-    mirror_images = mirror_root / "images" / suffix
-    mirror_labels = mirror_root / "labels" / suffix
-    if not mirror_images.exists():
-        _link_or_copy(source_path, mirror_images, copy_files=True)
-    if not mirror_labels.exists():
-        _link_or_copy(original_labels, mirror_labels)
-    # Ultralytics still checks the declared val directory when evaluating test.
-    raw["path"] = str(dataset_root)
-    raw[split] = str(mirror_images.resolve())
-    isolated = run_dir / "_input" / "data.yaml"
-    isolated.parent.mkdir(parents=True, exist_ok=True)
-    isolated.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        raise ValueError('检测数据集 YAML 必须是对象。')
+    root = _resolved_dataset_root(data_path, raw.get('path'))
+    raw[split] = str(_mirror_split(raw, root, run_dir / '_input' / 'dataset', split))
+    raw['path'] = str(root)
+    isolated = run_dir / '_input' / 'data.yaml'
+    isolated.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding='utf-8')
     return isolated
 
 
@@ -211,37 +182,20 @@ def detection_data(config: Mapping[str, Any]) -> Path | None:
     return next(iter(candidates), None)
 
 
-def _isolated_distillation_data(data_path: Path, run_dir: Path, *, copy_files: bool = False) -> Path:
-    """Mirror train and val label trees so Fork cache writes stay run-local."""
+def _isolated_distillation_data(data_path: Path, run_dir: Path) -> Path:
+    """Reuse the run's validation copy for calibration and training."""
     import yaml
 
-    raw = yaml.safe_load(data_path.read_text(encoding='utf-8')) or {}
+    raw = yaml.safe_load(data_path.read_text(encoding='utf-8'))
     if not isinstance(raw, dict):
-        raise ValueError('检测蒸馏数据集 YAML 必须是对象。')
+        raise ValueError('检测数据集 YAML 必须是对象。')
     root = _resolved_dataset_root(data_path, raw.get('path'))
-    target_root = run_dir / '_input' / 'distillation_dataset'
+    target_root = run_dir / '_input' / 'dataset'
     for split in ('train', 'val'):
-        entry = raw.get(split)
-        if not isinstance(entry, str) or not entry.strip():
-            raise ValueError(f'检测蒸馏 data.yaml 必须指定 {split} 图片目录。')
-        images = Path(entry).expanduser()
-        images = (images if images.is_absolute() else root / images).resolve()
-        if not images.is_dir():
-            raise ValueError(f'检测蒸馏 {split} 必须是现有图片目录：{images}')
-        if images.parent.name.lower() == 'images':
-            labels = images.parent.parent / 'labels' / images.name
-        elif images.name.lower() == 'images':
-            labels = images.parent / 'labels'
-        else:
-            raise ValueError(f'检测蒸馏仅支持标准 images/labels 数据集布局：{images}')
-        if not labels.is_dir():
-            raise FileNotFoundError(f'检测蒸馏找不到对应标签目录：{labels}')
-        _link_or_copy(images, target_root / 'images' / split, copy_files=copy_files)
-        _link_or_copy(labels, target_root / 'labels' / split)
+        _mirror_split(raw, root, target_root, split)
         raw[split] = f'images/{split}'
-    raw['path'] = str(target_root)
+    raw['path'] = str(target_root.resolve())
     target = run_dir / '_input' / 'distillation_data.yaml'
-    target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding='utf-8')
     return target
 
@@ -447,7 +401,7 @@ def _unique_target(path: Path) -> Path:
     raise RuntimeError(f"无法为检测模型产物生成唯一文件名：{path}")
 
 
-def evaluate_detector(detector, config: Mapping[str, Any], run_dir: Path, name: str) -> dict[str, Any]:
+def evaluate_detector(detector, config: Mapping[str, Any], run_dir: Path, name: str, *, plots: bool = True) -> dict[str, Any]:
     data = detection_data(config)
     if data is None:
         raise ValueError('检测压缩评估需要 dataset.data（YOLO data.yaml，包含 names 和 val）。')
@@ -463,7 +417,7 @@ def evaluate_detector(detector, config: Mapping[str, Any], run_dir: Path, name: 
         imgsz=config.get('dataset', {}).get('input_size', 640),
         batch=int(evaluation.get('batch_size', 1)), device=device,
         workers=0, project=str(run_dir), name=name, exist_ok=True,
-        plots=True, save_json=False, half=False,
+        plots=plots, save_json=False, half=False,
         conf=float(evaluation.get('conf', 0.001)), iou=float(evaluation.get('iou', 0.7)),
         fraction=float(evaluation.get('fraction', 1.0)),
     )
@@ -539,7 +493,7 @@ def benchmark_detector(detector, config: Mapping[str, Any], *, adapter: Detectio
             forward(model)
             sync()
             durations.append((time.perf_counter() - start) * 1000.0)
-    p95_index = max(0, min(len(durations) - 1, math.ceil(len(durations) * 0.95) - 1))
+    p95_index = math.ceil(repeats * 0.95) - 1
     return {
         'benchmark_device': str(device),
         'benchmark_input_size': [height, width],
@@ -556,7 +510,7 @@ def _paired_detector_benchmark(original, candidate, config: Mapping[str, Any]) -
     section = config["compression"]["structured"]
     device = resolve_device(config["model"].get("device", "auto"))
     size = config["dataset"].get("input_size", 640)
-    shape = (int(size[0]), int(size[-1])) if isinstance(size, (list, tuple)) else (int(size), int(size))
+    shape = _image_shape(size)
     warmup = int(section.get("benchmark_warmup", 5))
     repeats = int(section.get("benchmark_repeats", 20))
     if warmup < 0 or repeats < 1:
@@ -652,7 +606,12 @@ def run_detection_operation(module_id, config, state, run_dir, run_id):
             return _structured_stage(name, action, device_value=device_value)
 
         structured_section = config.get('compression', {}).get('structured', {})
-        structured_section = structured_section if isinstance(structured_section, Mapping) else {}
+        max_drop = float(structured_section.get('max_map50_95_drop', 0.05))
+        quality_gate_enabled = structured_section.get('quality_gate', True)
+        if not 0 <= max_drop <= 1:
+            raise ValueError('compression.structured.max_map50_95_drop 必须在 [0, 1] 内。')
+        if not isinstance(quality_gate_enabled, bool):
+            raise ValueError('compression.structured.quality_gate 必须是布尔值。')
         structured_method = normalize_structured_method(structured_section.get('method', 'scale'))
         epochs = int(structured_section.get('finetune_epochs', 80))
         if custom is not None and structured_method not in custom.GENERIC_STRUCTURED_METHODS:
@@ -661,7 +620,7 @@ def run_detection_operation(module_id, config, state, run_dir, run_id):
             raise ValueError('结构化微调轮数不能小于 0。')
         before = stage('剪枝前评估', lambda: evaluate(detector, 'before_structured_pruning'))
         before_speed = stage('剪枝前测速', lambda: benchmark_detector(detector, config, adapter=custom))
-        source_file_size = artifact_info(weights)['size_bytes']
+        source_file_size = weights.stat().st_size
         del detector
         detector = stage('重新加载待剪枝模型', lambda: load(weights))
         data = detection_data(config) if custom is None else None
@@ -672,8 +631,8 @@ def run_detection_operation(module_id, config, state, run_dir, run_id):
         calibrate = None
         if custom is not None and structured_method in {'taylor', 'fisher'}:
             calibrate = custom.calibrate
-        if custom is None and structured_method in {'taylor', 'fisher', 'latency_search', 'bn_gamma'}:
-            data = _isolated_distillation_data(data, run_dir, copy_files=True)
+        if custom is None and (epochs > 0 or structured_method in {'taylor', 'fisher', 'latency_search', 'bn_gamma'}):
+            data = _isolated_distillation_data(data, run_dir)
         if custom is None and structured_method in {'taylor', 'fisher', 'latency_search'}:
             from ..modules.gradient_calibration import detection_calibrator
 
@@ -726,13 +685,11 @@ def run_detection_operation(module_id, config, state, run_dir, run_id):
         else:
             from ..modules.latency_search import search_detector
 
-            detector, structured = stage('速度搜索', lambda: search_detector(
+            detector, structured = stage('智能剪枝方案选择', lambda: search_detector(
                 detector, config, structured_dir, before['evaluation_map50_95'], calibrate,
-                evaluate,
+                lambda candidate, name: evaluate_detector(candidate, config, run_dir, name, plots=False),
                 lambda original, candidate: _paired_detector_benchmark(original, candidate, config),
             ))
-        if custom is None and structured_method == 'lamp' and epochs > 0:
-            data = _isolated_distillation_data(data, run_dir, copy_files=True)
         if custom is not None:
             before_finetune = _parameter_signature(detector.model)
             detector, finetune = stage('微调', lambda: custom.finetune(detector, structured_dir, epochs))
@@ -767,18 +724,14 @@ def run_detection_operation(module_id, config, state, run_dir, run_id):
         metadata.update({f'after_{key}': value for key, value in after_speed.items()})
         metadata.update({f'before_{key}': value for key, value in before_speed.items()})
         metadata['source_model_file_size_bytes'] = source_file_size
-        target_file_size = artifact_info(target)['size_bytes']
+        target_file_size = target.stat().st_size
         metadata['file_size_reduction'] = (1.0 - target_file_size / source_file_size) if source_file_size else None
         before_ms = before_speed.get('benchmark_inference_ms_median')
         after_ms = after_speed.get('benchmark_inference_ms_median')
         metadata['benchmark_speedup_ratio'] = (before_ms / after_ms) if before_ms and after_ms else None
         metadata['before_structured_pruning'] = before
         metadata['map50_95_delta'] = metadata['evaluation_map50_95'] - before['evaluation_map50_95']
-        structured_section = config.get('compression', {}).get('structured', {})
-        structured_section = structured_section if isinstance(structured_section, Mapping) else {}
-        max_drop = float(structured_section.get('max_map50_95_drop', 0.05))
-        quality_gate_enabled = bool(structured_section.get('quality_gate', True))
-        quality_gate_passed = metadata['map50_95_delta'] >= -max_drop
+        quality_gate_passed = within_map_drop(-metadata['map50_95_delta'], max_drop)
         metadata['quality_gate'] = {
             'enabled': quality_gate_enabled,
             'max_map50_95_drop': max_drop,
@@ -786,15 +739,21 @@ def run_detection_operation(module_id, config, state, run_dir, run_id):
         }
         metadata['structured_method'] = structured_method
         if structured_method == 'latency_search':
-            confirmed = stage('速度搜索复测', lambda: _paired_detector_benchmark(load(input_weights), reloaded, config))
+            confirmed = stage('智能剪枝复测', lambda: _paired_detector_benchmark(load(input_weights), reloaded, config))
             metadata['search_recheck'] = confirmed
             confirmation_path = structured_dir / 'latency-confirmation.json'
             passed = (confirmed['paired_gain'] >= float(structured_section.get('min_latency_gain', 0.05))
                       and confirmed['candidate_p95'] <= confirmed['baseline_p95'] and quality_gate_passed)
-            write_json(confirmation_path, dict(confirmed, passed=passed,
+            winner = metadata['search_winner']
+            write_json(confirmation_path, dict(confirmed, passed=passed, selected_candidate=winner['name'],
                        map50_95_delta=metadata['map50_95_delta']))
             if not passed:
                 raise ValueError(f'复测未同时通过精度和延迟门禁，建议保留原模型。复测记录：{confirmation_path}')
+            ratios = '、'.join(f"阶段 {entry['stage']} 剪 {entry['requested_ratio']:.1%}"
+                              for entry in winner['stage_plan'])
+            print(f"[智能剪枝] 参数减少 {winner['parameter_reduction']:.1%}，"
+                  f"复测延迟下降 {confirmed['paired_gain']:.1%}。"
+                  f"{ratios or '采用残差块剪枝'}。方案见 {structured['search_report_path']}", flush=True)
         metadata['note'] = (
             '依赖感知剪枝物理删除通道并同步调整依赖层；'
             if structured_method != 'scale'
@@ -826,9 +785,7 @@ def run_detection_operation(module_id, config, state, run_dir, run_id):
         after = before if candidate == reference else evaluate_detector(
             YOLO(str(candidate), task='detect'), validation_config, run_dir, 'onnx_quantized_validation')
         delta = after['evaluation_map50_95'] - before['evaluation_map50_95']
-        if not math.isfinite(delta):
-            raise ValueError('ONNX 量化前后的 mAP50–95 差值必须为有限数值。')
-        gate_passed = delta >= -max_drop
+        gate_passed = within_map_drop(-delta, max_drop)
         metadata.update(details, **after, fp32_validation=before, map50_95_delta=delta,
                         fp32_artifact=str(reference), model_file_size_bytes=candidate.stat().st_size,
                         quality_gate={'max_map50_95_drop': max_drop, 'passed': gate_passed})
@@ -838,7 +795,6 @@ def run_detection_operation(module_id, config, state, run_dir, run_id):
             raise ValueError(f'ONNX {details["precision"]} 的 mAP50–95 降幅 {-delta:.4f} 超过 {max_drop:.4f}，请查看 {report_path}。')
         weights = candidate
     elif module_id == 'artifact.export':
-        import shutil
         source = Path(weights).resolve()
         target = config.get('export', {}).get('path') or run_dir / 'artifacts' / 'multi_processing' / f'{source.stem}-export{source.suffix}'
         target = Path(target).resolve()
@@ -852,14 +808,13 @@ def run_detection_operation(module_id, config, state, run_dir, run_id):
             metadata.update(evaluate_detector(YOLO(str(target), task='detect'), config, run_dir, 'export_validation'))
         else:
             metadata.update(evaluate(load(target), 'export_validation'))
-        export_info = {'source': artifact_info(source), 'target': target}
         weights = target
     elif module_id != 'model.parameters':
         raise ValueError(f'未支持的检测压缩模块：{module_id}')
     metadata['task'] = 'detect'
     if adapter is not None:
         metadata['adapter'] = config['model']['adapter']
-    metadata['model_file_size_bytes'] = artifact_info(weights)['size_bytes']
+    metadata['model_file_size_bytes'] = weights.stat().st_size
     if not head:
         baseline_metadata = metadata
         if 'before_unstructured_pruning' in metadata:
@@ -893,10 +848,11 @@ def run_detection_operation(module_id, config, state, run_dir, run_id):
         state.advance(head)
     elif module_id in {'baseline.evaluate', 'model.parameters'}:
         state.versions[head].setdefault('metadata', {}).update(metadata)
-    if 'export_info' in locals():
-        metadata['verification'] = {'reload': True, 'validation': 'evaluated', 'task': 'detect'}
     result = {'module': module_id, 'status': 'succeeded', 'version_id': head,
-              'artifact': artifact_info(weights), 'metadata': metadata}
+              'artifact': artifact_info(weights) if module_id == 'artifact.export' else state.versions[head]['artifact'],
+              'metadata': metadata}
+    if module_id == 'artifact.export':
+        result['verification'] = {'reload': True, 'validation': 'evaluated', 'task': 'detect'}
     return result
 
 
@@ -938,8 +894,7 @@ def _run_detection_distillation(config, state, run_dir, run_id):
     # Use one dataset snapshot and image size for both comparisons. The input
     # mirror also prevents validation/training caches from touching user data.
     evaluation_config = dict(config)
-    evaluation_config['dataset'] = {**config.get('dataset', {}),
-                                    'data': str(training_data), 'input_size': settings['imgsz']}
+    evaluation_config['dataset'] = {**config.get('dataset', {}), 'input_size': settings['imgsz']}
     teacher_params = parameter_metrics(teacher.model)['parameter_count']
     initial_params = parameter_metrics(student.model)['parameter_count']
     initial_signature = _parameter_signature(student.model)
@@ -971,7 +926,7 @@ def _run_detection_distillation(config, state, run_dir, run_id):
         'map50_delta': after['evaluation_map50'] - before['evaluation_map50'],
         'map50_95_delta': after['evaluation_map50_95'] - before['evaluation_map50_95'],
         **training,
-        'model_file_size_bytes': artifact_info(final_path)['size_bytes'],
+        'model_file_size_bytes': final_path.stat().st_size,
     }
     # Parent must be the explicit student initialization, never an unrelated
     # current head (which may have been populated by an earlier operation).
@@ -984,5 +939,5 @@ def _run_detection_distillation(config, state, run_dir, run_id):
         parent_version_id=head, run_id=run_id, method='detection_distillation', metadata=metadata)
     state.advance(version['id'])
     return {'module': 'distillation.detection', 'status': 'succeeded',
-            'version_id': version['id'], 'artifact': artifact_info(final_path),
+            'version_id': version['id'], 'artifact': version['artifact'],
             'metadata': metadata, 'verification': {'reload': True, 'validation': 'evaluated', 'task': 'detect'}}

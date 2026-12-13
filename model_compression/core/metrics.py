@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Mapping
+
+
+def within_map_drop(drop: float, limit: float) -> bool:
+    """Allow for rounding when subtracting two mAP values in [0, 1]."""
+    return drop <= limit or math.isclose(drop, limit, rel_tol=0, abs_tol=math.ulp(1.0))
 
 
 def compare_to_baseline(baseline: Mapping[str, Any], current: Mapping[str, Any]) -> dict[str, Any]:
@@ -21,4 +27,4 @@ def compare_to_baseline(baseline: Mapping[str, Any], current: Mapping[str, Any])
     }
 
 
-__all__ = ["compare_to_baseline"]
+__all__ = ["compare_to_baseline", "within_map_drop"]

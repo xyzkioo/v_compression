@@ -598,7 +598,10 @@ def environments() -> list[dict[str, str]]:
         pass
     for conda_exe in conda_executables:
         try:
-            completed = subprocess.run([str(conda_exe), "env", "list", "--json"], capture_output=True, text=True, timeout=8, check=False)
+            completed = subprocess.run(
+                [str(conda_exe), "env", "list", "--json"], capture_output=True, text=True, timeout=8, check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
             for raw in json.loads(completed.stdout).get("envs", []):
                 prefixes.add(Path(raw).expanduser())
         except (OSError, ValueError, subprocess.TimeoutExpired):

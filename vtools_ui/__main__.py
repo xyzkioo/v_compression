@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import runpy
+import os
 import sys
+import traceback
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 from vtools_ui.standalone import configure
@@ -29,11 +32,37 @@ def _run_bundled_script(argv: list[str]) -> int | None:
     return 0
 
 
-def main(argv=None):
-    configure()
-    from vtools_ui.webapp.server import run
+def _start(argv: list[str] | None) -> int:
     bundled_code = _run_bundled_script(sys.argv)
-    return run(argv) if bundled_code is None else bundled_code
+    if bundled_code is not None:
+        return bundled_code
+    from vtools_ui.webapp.server import run
+
+    return run(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    configure()
+    if sys.platform != "win32" or not getattr(sys, "frozen", False):
+        return _start(argv)
+
+    log_path = Path(os.environ["VTOOLS_USER_DATA"]).expanduser() / "logs" / "desktop.log"
+    detail = str(log_path)
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8", buffering=1) as log, redirect_stdout(log), redirect_stderr(log):
+            try:
+                return _start(argv)
+            except Exception:
+                traceback.print_exc()
+    except OSError as error:
+        detail = str(error)
+
+    if sys.argv[1:2] != ["--run-script"]:
+        import ctypes
+
+        ctypes.windll.user32.MessageBoxW(None, f"v_compression 启动失败。\n\n{detail}", "v_compression", 0x10)
+    return 1
 
 if __name__ == "__main__":
     raise SystemExit(main())

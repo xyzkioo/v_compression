@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Start this project's UI; native double-click startup keeps a diagnostic log."""
-import json
 import os
 import shutil
 import subprocess

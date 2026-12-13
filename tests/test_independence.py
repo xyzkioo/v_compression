@@ -1,6 +1,5 @@
 """Verify private source ownership and protocol boundaries."""
 import ast
-import json
 import os
 import sys
 import tempfile

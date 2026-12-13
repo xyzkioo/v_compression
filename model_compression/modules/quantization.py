@@ -17,29 +17,27 @@ def quantize_dynamic_int8(model: Any, config: Mapping[str, Any] | None = None):
         import torch  # type: ignore
     except ImportError as exc:
         raise RuntimeError("动态量化需要 PyTorch") from exc
-    values = dict(config or {})
-    supported = {torch.nn.Linear}
-    for name in ("LSTM", "GRU", "LSTMCell", "GRUCell"):
-        item = getattr(torch.nn, name, None)
-        if item is not None:
-            supported.add(item)
+    if (config or {}).get("dtype", "qint8") != "qint8":
+        raise ValueError("动态 INT8 量化要求 compression.dtype 为 qint8")
+    supported = {torch.nn.Linear, torch.nn.LSTM, torch.nn.GRU, torch.nn.LSTMCell, torch.nn.GRUCell}
+    mapping = torch.ao.quantization.get_default_dynamic_quant_module_mappings()
+    quantized_types = tuple(mapping[layer] for layer in supported)
+    before = sum(type(module) in supported for module in model.modules())
+    if not before:
+        raise ValueError("动态 INT8 量化未找到可转换的 Linear、LSTM、GRU 或循环单元")
+    existing = sum(isinstance(module, quantized_types) for module in model.modules())
     source = copy.deepcopy(model).cpu().eval()
-    before = sum(1 for module in source.modules() if type(module) in supported)
+    # PyTorch replaces child modules. Wrap the root so a standalone layer is converted too.
     result = torch.ao.quantization.quantize_dynamic(
-        source,
+        torch.nn.Sequential(source),
         qconfig_spec=supported,
-        dtype=getattr(torch, str(values.get("dtype", "qint8")), torch.qint8),
-        inplace=False,
-    )
-    dynamic_linear = getattr(getattr(torch.nn, "quantized", None), "dynamic", None)
-    quantized_types = tuple(
-        item for item in (
-            getattr(dynamic_linear, "Linear", None) if dynamic_linear else None,
-            getattr(dynamic_linear, "LSTM", None) if dynamic_linear else None,
-            getattr(dynamic_linear, "GRU", None) if dynamic_linear else None,
-        ) if isinstance(item, type)
-    )
-    after = sum(1 for module in result.modules() if quantized_types and isinstance(module, quantized_types))
+        dtype=torch.qint8,
+        mapping=mapping,
+        inplace=True,
+    )[0]
+    after = sum(isinstance(module, quantized_types) for module in result.modules()) - existing
+    if after <= 0:
+        raise RuntimeError("动态 INT8 量化未转换任何新层")
     return result, {"method": "dynamic_int8", "candidate_layer_count": before, "quantized_layer_count": after, "device": "cpu"}
 
 

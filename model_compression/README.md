@@ -39,7 +39,11 @@ python model_compression/run_model_compression.py
 
 默认会在 `user-data/runs/runN/` 生成 `effective_config.json` 和扁平化的 `summary.json`。模型文件统一位于 `artifacts/structured_pruning`、`artifacts/unstructured_pruning`、`artifacts/distillation`、`artifacts/quantization` 或 `artifacts/multi_processing`。分类流程没有配置数据集时，基线仍会记录参数量并将评测标记为跳过；YOLO 检测基线需要填写 `dataset.data` 才能进行 mAP 评估。执行内容只由 `modules` 开关决定。
 
-`effective_config.json` 的 `modules` 记录 YAML 与 `--only`、`--enable`、`--disable` 合并后的实际开关。结构化检测压缩启动前检查 CUDA 显存；总量低于 8 GiB 或当前空闲低于 6 GiB 时提示风险。日志标注剪枝前后评估、测速、依赖图追踪、微调和保存阶段，附阶段边界的 CUDA 空闲、已分配、已保留及本进程阶段峰值；OOM 错误会标明阶段。这不是精确容量预测，实际峰值还受输入尺寸、batch size、其他进程及模型结构影响。
+设置 `run.enabled: false` 后，原生脚本会在 `run.root` 下为每次运行新建 `adhoc-*` 目录，避免覆盖上一次报告。显式指定的 `--run-dir` 优先。
+
+`modules` 中的开关请写成 YAML 布尔值 `true` 或 `false`。引号包裹的字符串、数字和空值会报错。`effective_config.json` 的 `modules` 记录 YAML 与 `--only`、`--enable`、`--disable` 合并后的实际开关。
+
+结构化检测压缩启动前检查 CUDA 显存。总量低于 8 GiB 或当前空闲低于 6 GiB 时提示风险。日志标注剪枝前后评估、测速、依赖图追踪、微调和保存阶段，附阶段边界的 CUDA 空闲、已分配、已保留及本进程阶段峰值。OOM 错误会标明阶段。实际峰值还受输入尺寸、batch size、其他进程及模型结构影响。
 
 典型运行目录如下：
 
@@ -58,7 +62,7 @@ runN/
 
 `summary.json` 只在 `model` 段记录一次公共模型信息，阶段结果使用 `baseline`、`unstructured_pruning`、`structured_pruning`、`distillation`、`quantization` 和 `multi_processing` 六个类别；每类按需包含 `parameters`、`metrics` 和相对于 runN 的 `artifact` 路径。
 
-YOLO 检测可用 `compression.quantize.onnx` 生成 FP32、FP16 或静态 INT8 ONNX。分类模型可用 `compression.quantize.dynamic_int8` 量化支持的层。两项均按需启用。检测 ONNX 的配置、精度对照和产物见 [接口说明](../docs/interface.md#检测-onnx-精度)。
+YOLO 检测可用 `compression.quantize.onnx` 生成 FP32、FP16 或静态 INT8 ONNX。分类模型可用 `compression.quantize.dynamic_int8` 量化 Linear、LSTM、GRU、LSTMCell 和 GRUCell。该模块使用 `qint8`，如显式设置 `compression.dtype`，只接受 `qint8`。检测 ONNX 的配置、精度对照和产物见 [接口说明](../docs/interface.md#检测-onnx-精度)。
 
 需要执行某个模块时，可以直接使用统一模块 ID：
 
@@ -71,6 +75,12 @@ python model_compression/run_model_compression.py --list-modules
 ```
 
 显式传入 `--only ''` 表示关闭全部模块，不恢复 YAML 默认选择；不能与 `--enable/--disable` 混用。
+
+没有启用模块时，摘要状态为 `skipped`。分类测速取中位数作为 P50，P95 取从小到大排列后第 `ceil(0.95 × repeats)` 个耗时。预热次数可为零，正式计时至少一次。
+
+非结构化剪枝报告中的 `prunable_parameter_count` 为参与剪枝的权重总数，`pruned_parameter_count` 为本次新增的零权重数，`zero_parameter_count` 包括原有零权重。目标稀疏率大于零但未新增零权重时会报错。动态 INT8 只统计本次转换的层，未转换任何层时会报错。
+
+原生 YOLO 验证、校准和训练共用本次运行目录下的 `_input/dataset` 副本，避免图片自动修复或缓存写入影响源数据。请为所用数据划分预留复制空间。支持标准 `images/labels` 目录、目录列表和 `.txt` 图片清单，清单内的相对路径从清单所在目录解析。
 
 也可以通过本项目的 JSON 协议入口调用：
 

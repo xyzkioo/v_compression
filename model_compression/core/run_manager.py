@@ -6,13 +6,11 @@ import json
 import os
 import tempfile
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping
 
 
-def prepare_run_directory(config: Mapping[str, Any], requested: str | Path | None = None) -> Optional[Path]:
+def prepare_run_directory(config: Mapping[str, Any], requested: str | Path | None = None) -> Path:
     run = config.get("run") if isinstance(config.get("run"), Mapping) else {}
-    if not bool(run.get("enabled", True)) and requested is None:
-        return None
     root = Path(str(run.get("root", "model_compression/runs"))).expanduser().resolve()
     if requested:
         target = Path(str(requested)).expanduser()
@@ -20,6 +18,9 @@ def prepare_run_directory(config: Mapping[str, Any], requested: str | Path | Non
             target = root / target
         target = target.resolve()
         target.mkdir(parents=True, exist_ok=False)
+    elif not run.get("enabled", True):
+        root.mkdir(parents=True, exist_ok=True)
+        target = Path(tempfile.mkdtemp(prefix="adhoc-", dir=root))
     elif str(run.get("name", "auto")).lower() == "auto":
         root.mkdir(parents=True, exist_ok=True)
         index = 1
@@ -31,7 +32,6 @@ def prepare_run_directory(config: Mapping[str, Any], requested: str | Path | Non
             except FileExistsError:
                 index += 1
     else:
-        root.mkdir(parents=True, exist_ok=True)
         target = root / str(run["name"])
         target.mkdir(parents=True, exist_ok=False)
     for category in ("structured_pruning", "unstructured_pruning", "distillation", "quantization", "multi_processing"):

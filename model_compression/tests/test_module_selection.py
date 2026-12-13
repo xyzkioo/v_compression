@@ -10,6 +10,13 @@ from model_compression.core.module_selection import (
 
 
 class CompressionModuleSelectionTests(unittest.TestCase):
+    def test_module_switches_require_booleans(self):
+        with self.assertRaisesRegex(ValueError, "modules"):
+            resolve_compression_modules({"modules": None})
+        for value in ("false", 0, None):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "baseline.evaluate"):
+                resolve_compression_modules({"modules": {"baseline.evaluate": value}})
+
     def test_modes_select_one_transformation_and_exclude_public_baseline_for_detection_distillation(self):
         transformations = {key for key in resolve_compression_modules({})
                            if key.startswith(('compression.', 'distillation.'))}

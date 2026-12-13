@@ -18,6 +18,8 @@ def main():
                '--name', slug, '--paths', str(ROOT), '--collect-all', 'webview', '--collect-all', 'PySide6',
                '--distpath', str(ROOT / 'dist'), '--workpath', str(ROOT / 'build'), '--specpath', str(ROOT / 'build'),
                '--add-data', str(ROOT / 'vtools_ui/webapp/frontend/dist') + os.pathsep + 'vtools_ui/webapp/frontend/dist']
+    if os.name == 'nt':
+        command.append('--windowed')
     for package in (owner, 'vtools_runtime', 'env_test'):
         command += ['--add-data', str(ROOT / package) + os.pathsep + package]
     command += [str(ROOT / 'vtools_ui/__main__.py')]

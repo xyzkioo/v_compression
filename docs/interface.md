@@ -1,4 +1,4 @@
-# 模型压缩 接口 v1（软件 1.0.4）
+# 模型压缩 接口 v1（软件 1.0.6）
 
 ## 输入
 
@@ -20,6 +20,8 @@
 `component` 固定为 `model_compression`。输入字段为 `weights`、`data`、`train`、`val`、`teacher_weights`、`student_weights` 和 `structured_initial_weights`。选项包括 `device`、`task`、`structured_scale`、`structured_method`、`structured_methods`、`structured_epochs`、`quantization_precision`，以及模块 ID 数组 `only`、`enable`、`disable`。`only: []` 表示关闭所有模块，`only` 与启用或关闭选项互斥。
 
 `structured_method` 可为 `taylor`、`lamp`、`fisher`、`bn_gamma`、`latency_search`、`torch_pruning` 或 `scale`。它覆盖本次 YAML 的 `compression.structured.method`，不修改原 YAML。
+
+`latency_search` 自动确定每个阶段的剪枝通道数。它扫描受支持的顶层卷积以及 C2f/C3k2、C2PSA 和 SPPF 的输出，遵循 `protected_stages` 与 `channel_round`。`channel_sparsity` 由该方法的搜索替代，`max_pruned_layers` 限制单个组合的通道剪枝层数，`search_candidates` 限制组合试验数（1–32），逐阶段和单独删块试验另计。`latency-search.json` 的 `stage_sensitivity` 和 `candidates` 记录搜索覆盖与实测指标，`recommendation.stage_plan` 给出推荐的逐层通道数和比例。`parameter_reduction` 是整模参数降幅，`root_channel_reduction` 是主动删掉的通道总数除以受支持且未保护的阶段输出通道总数。保存重载后的 `latency-confirmation.json` 记录最终验收结果。
 
 `structured_methods` 接收非空且无重复的方法 ID 数组，与 `structured_method` 互斥。CLI 可用 `--structured-methods taylor lamp`。仅适用于目标检测的结构化剪枝模式。省略 `only` 时执行结构化剪枝、参数统计和基线评估，显式指定时必须包含结构化剪枝，也可包含参数统计和基线评估。多方法任务依次独立运行，各自使用同一输入权重。子目录为 `artifacts/<方法 ID>/`，批次汇总位于 `artifacts/structured-methods.json`。某个方法失败时继续执行其他方法，整批以退出码 2 报告失败并保留已生成的结果。
 
@@ -48,7 +50,7 @@
 | `save_model(model, path)` | 可选。若提供，加载器需能恢复变化后的通道结构。默认保存完整 PyTorch 模型，加载时需使用原 adapter 和模型类。 |
 | `forward_for_pruning(model, *args, **kwargs)` | 可选。返回供依赖图追踪的特征。追踪骨干时应返回供检测头使用的全部特征。测速和评估仍使用完整模型。 |
 
-幅值通道剪枝、LAMP、Taylor 和 Fisher 复用依赖图删通道。工具检查固定测试输入下的输出形状，并在保存后检查重新加载的参数形状。分层 BN-γ、通道 + 残差块搜索和模型规格缩放依赖 YOLO 训练器或结构。使用这三种方法的自定义 adapter 可提供 `load_detector(weights, device, config)`，返回可供 Ultralytics 评估、训练、保存和重载的 YOLO 检测实例，且模型仍需具备对应方法要求的层、BN 或规格表。检测蒸馏使用原生 Ultralytics Fork。
+幅值通道剪枝、LAMP、Taylor 和 Fisher 复用依赖图删通道。工具检查固定测试输入下的输出形状，并在保存后检查重新加载的参数形状。分层 BN-γ、智能剪枝和模型规格缩放依赖 YOLO 训练器或结构。使用这三种方法的自定义 adapter 可提供 `load_detector(weights, device, config)`，返回可供 Ultralytics 评估、训练、保存和重载的 YOLO 检测实例，且模型仍需具备对应方法要求的层、BN 或规格表。检测蒸馏使用原生 Ultralytics Fork。
 
 ### TorchVision 风格模型
 
@@ -87,3 +89,5 @@ stdout 只输出一个最终 JSON 对象；`--stream-logs` 将实时后端日志
 业务文件位于 `artifacts/` 内；具体相对路径以 `result.json` 的 `artifacts[].path` 为准，将该路径拼接到本次 `run_dir` 即可定位文件。直接执行业务原生脚本时没有统一协议外层目录，其业务报告可以直接位于原生运行目录。
 
 后端创建业务目录后异常退出时，组件会在缺少原生摘要的情况下补写 `artifacts/summary.json`，记录退出码及日志中最后运行的模块和阶段。
+
+单次任务的后端退出码为零时，组件从 `artifacts/summary.json` 读取 `succeeded` 或 `skipped` 状态。未启用模块时返回 `skipped`。摘要缺失、无法解析或状态不符时，组件返回 `failed` 并保留实际的 `backend_exit_code`。

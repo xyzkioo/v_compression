@@ -92,16 +92,20 @@ def resolve_compression_modules(
     与 speed_test/model_diagnostics 的行为保持一致。
     """
 
-    modules = dict(COMPRESSION_MODULES)
-    configured = config.get("modules")
-    if isinstance(configured, Mapping):
-        unknown = set(map(str, configured)) - set(modules)
+    if "modules" in config:
+        configured = config["modules"]
+        if not isinstance(configured, Mapping):
+            raise ValueError("modules 必须是 module_id: true/false 的对象")
+        unknown = sorted(str(key) for key in configured if key not in COMPRESSION_MODULES)
         if unknown:
-            raise ValueError(f"未知模型压缩模块：{', '.join(sorted(unknown))}")
-        modules = {key: False for key in modules}
-        modules.update({str(key): bool(value) for key, value in configured.items()})
-    elif configured is not None:
-        raise ValueError("modules 必须是 module_id: true/false 的对象")
+            raise ValueError(f"未知模型压缩模块：{', '.join(unknown)}")
+        modules = dict.fromkeys(COMPRESSION_MODULES, False)
+        for key, value in configured.items():
+            if not isinstance(value, bool):
+                raise ValueError(f"modules.{key} 必须是布尔值 true/false")
+            modules[key] = value
+    else:
+        modules = dict(COMPRESSION_MODULES)
 
     only_values, enable_values, disable_values = (
         _split(only),

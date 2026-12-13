@@ -19,15 +19,18 @@ from model_compression.run_model_compression import _RunState
 
 class OnnxQualityGateTests(unittest.TestCase):
     def test_quantization_registers_only_candidates_that_pass_quality_gate(self):
-        for score, expected in ((0.68, True), (0.60, False), (float("nan"), False)):
+        for score, expected in ((0.78, True), (0.75, True), (0.749999, False), (float("nan"), False)):
             with self.subTest(candidate_map=score), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 weights = root / "source.pt"
                 data = root / "data.yaml"
                 reference = root / "model-fp32.onnx"
                 candidate = root / "model-int8.onnx"
-                for path in (weights, data, reference, candidate):
+                for path in (weights, reference, candidate):
                     path.write_bytes(b"test artifact")
+                (root / "images/val").mkdir(parents=True)
+                (root / "labels/val").mkdir(parents=True)
+                data.write_text("val: images/val\nnames: [object]\n", encoding="utf-8")
                 config = {
                     "model": {"task": "detect", "weights": str(weights)},
                     "dataset": {"data": str(data)},
@@ -38,7 +41,7 @@ class OnnxQualityGateTests(unittest.TestCase):
                     box = SimpleNamespace(map=value, map50=0.9, mp=0.8, mr=0.8)
                     return SimpleNamespace(val=Mock(return_value=SimpleNamespace(box=box)))
 
-                ultralytics.YOLO = Mock(side_effect=[detector_with_map(0.7), detector_with_map(score)])
+                ultralytics.YOLO = Mock(side_effect=[detector_with_map(0.8), detector_with_map(score)])
                 state = _RunState()
                 detector = SimpleNamespace(model=SimpleNamespace(parameters=lambda: []))
                 with patch.dict(sys.modules, {"ultralytics": ultralytics}), patch(

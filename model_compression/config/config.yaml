@@ -46,7 +46,7 @@ compression:
     benchmark_repeats: 20
     quality_gate: true
     max_map50_95_drop: 0.05
-    channel_sparsity: 0.1
+    channel_sparsity: 0.1  # latency_search 自动选择各阶段通道数
     channel_round: 8
     max_pruned_layers: 6
     stage_selection: all
@@ -59,7 +59,7 @@ compression:
     bn_sparse_coefficient: 0.01
     bn_sparse_learning_rate: 0.0004
     bn_sparse_input_size: 640
-    search_candidates: 8
+    search_candidates: 8  # latency_search 的组合试验上限，逐阶段试剪单独计数
     min_latency_gain: 0.05
 distillation:
   # 教师须与 dataset.data 的类别名称和顺序一致。

@@ -81,8 +81,6 @@ def normalize_request(component: str, request: Mapping[str, Any], base: Path) ->
         if unknown:
             raise ValueError(f"{component} 不支持 {label}：{', '.join(sorted(unknown))}")
     for (key, value) in inputs.items():
-        if key == 'adapter' and isinstance(value, str) and value and (not any((c in value for c in ('/', '\\')))) and (not value.endswith('.py')):
-            continue
         inputs[key] = _path(value, base, f'inputs.{key}')
     for (key, value) in options.items():
         if key in SELECTION:
@@ -113,19 +111,17 @@ def normalize_request(component: str, request: Mapping[str, Any], base: Path) ->
 
 def _write_text(path: Path, payload: str) -> None:
     """An interrupted writer never leaves half a manifest or configuration."""
-    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as stream:
-        temporary = Path(stream.name)
-        try:
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
-        except BaseException:
-            temporary.unlink(missing_ok=True)
-            raise
-    try:
         os.replace(temporary, path)
     finally:
-        temporary.unlink(missing_ok=True)
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 def write_json(path: Path, value: Any) -> None:
     _write_text(path, json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + '\n')
@@ -164,14 +160,17 @@ def _arguments(request: dict[str, Any], config: Path, artifacts: Path) -> list[s
 
 def _artifacts(root: Path) -> list[dict[str, Any]]:
     items = []
-    for path in sorted((root / 'artifacts').rglob('*')):
-        relative = path.relative_to(root)
-        if '_input' in relative.parts or path.is_symlink() or (not path.is_file()):
-            continue
-        if root not in path.resolve().parents:
-            continue
-        items.append({'path': relative.as_posix(), 'size_bytes': path.stat().st_size, 'kind': 'model' if path.suffix.lower() in {'.pt', '.pth', '.ckpt', '.onnx', '.engine', '.kmodel', '.tflite', '.torchscript'} else 'report'})
-    return items
+    model_suffixes = {'.pt', '.pth', '.ckpt', '.onnx', '.engine', '.kmodel', '.tflite', '.torchscript'}
+    for directory, folders, files in os.walk(root / 'artifacts'):
+        # Never traverse the dataset copies, including nested batch runs.
+        folders[:] = [name for name in folders if name != '_input']
+        for name in files:
+            path = Path(directory) / name
+            if path.is_symlink() or not path.is_file() or root not in path.resolve().parents:
+                continue
+            items.append({'path': path.relative_to(root).as_posix(), 'size_bytes': path.stat().st_size,
+                          'kind': 'model' if path.suffix.lower() in model_suffixes else 'report'})
+    return sorted(items, key=lambda item: item['path'])
 
 def _run_structured_batch(
     request: dict[str, Any], snapshot: Path, root: Path, result: dict[str, Any],
@@ -295,9 +294,14 @@ def execute_request(component: str, request: Mapping[str, Any], *, base: Path | 
                 _run_structured_batch(normalized, snapshot, root, result, stdout, stream_logs)
             else:
                 backend_code = _run_worker(component, normalized, snapshot, root, result, stdout, stderr, stream_logs)
-                skipped = backend_code == 0 and normalized['options'].get('only') == []
-                result.update(backend_exit_code=backend_code, exit_code=0 if backend_code == 0 else 2, status='skipped' if skipped else 'succeeded' if backend_code == 0 else 'failed')
-                if backend_code != 0:
+                result['backend_exit_code'] = backend_code
+                if backend_code == 0:
+                    report = json.loads((root / 'artifacts' / 'summary.json').read_text(encoding='utf-8'))
+                    if not isinstance(report, dict) or report.get('status') not in ('succeeded', 'skipped'):
+                        raise ValueError('后端退出码为 0，但 summary.json 未记录成功或跳过状态')
+                    result.update(exit_code=0, status=report['status'])
+                else:
+                    result.update(exit_code=2, status='failed')
                     result['error'] = {'type': 'BackendFailed', 'message': f'后端退出码 {backend_code}，详见 stdout.log、stderr.log 与业务报告'}
                     from model_compression.core.interrupted_run import write_interrupted_summary
 

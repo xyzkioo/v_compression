@@ -7,10 +7,39 @@ from pathlib import Path
 from model_compression.core.run_manager import prepare_run_directory, write_json
 from model_compression.core.model_runtime import resolve_device, save_model
 from model_compression.core.detection import _isolated_validation_data
-from model_compression.run_model_compression import _RunState, _build_summary
+from model_compression.run_model_compression import _RunState, _build_summary, _run_comparison
 
 
 class RunLayoutTests(unittest.TestCase):
+    def test_comparison_without_models_fails(self):
+        with self.assertRaisesRegex(ValueError, "没有可对比"):
+            _run_comparison(_RunState())
+
+    def test_classification_latency_uses_median_and_nearest_rank_p95(self):
+        from torch.nn import Identity
+        from model_compression.core.model_runtime import benchmark_model_call
+
+        for samples, median, p95 in [([1, 2, 9], 2, 9), ([1, 3], 2, 3)]:
+            ticks = [t for ms in samples for t in (0, ms / 1000)]
+            with patch("model_compression.core.model_runtime.time.perf_counter", side_effect=ticks):
+                result = benchmark_model_call(Identity(), {"warmup": 0, "repeats": len(samples), "input_size": 4}, device="cpu")
+            self.assertAlmostEqual(result["latency_p50_ms"], median)
+            self.assertAlmostEqual(result["latency_p95_ms"], p95)
+        with self.assertRaisesRegex(ValueError, "repeats"):
+            benchmark_model_call(Identity(), {"repeats": 0}, device="cpu")
+
+    def test_adhoc_runs_do_not_share_reports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = {"run": {"root": tmp, "enabled": False}}
+            first = prepare_run_directory(config)
+            write_json(first / "summary.json", {"run": 1})
+            second = prepare_run_directory(config)
+            self.assertNotEqual(first, second)
+            self.assertEqual(second.parent, Path(tmp).resolve())
+            self.assertTrue((second / "artifacts/quantization").is_dir())
+            self.assertFalse((second / "summary.json").exists())
+            self.assertEqual(json.loads((first / "summary.json").read_text(encoding="utf-8")), {"run": 1})
+
     def test_run_state_uses_latest_artifact_for_sequential_modules(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -55,6 +84,40 @@ class RunLayoutTests(unittest.TestCase):
             self.assertTrue((run_dir / "_input" / "dataset" / "images" / "val").exists())
             self.assertTrue((run_dir / "_input" / "dataset" / "labels" / "val").exists())
             self.assertFalse((labels.parent / "val.cache").exists())
+
+    def test_validation_mirror_keeps_same_named_samples_in_different_directories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for kind in ("images", "labels"):
+                for split in ("a", "b"):
+                    folder = root / kind / split
+                    folder.mkdir(parents=True)
+                    (folder / ("x.jpg" if kind == "images" else "x.txt")).write_text(split)
+            data = root / "data.yaml"
+            data.write_text("val: [images/a, images/b]\nnames: [cat]\n", encoding="utf-8")
+            _isolated_validation_data(data, root / "run", "val")
+            dataset = root / "run/_input/dataset"
+            for index, expected in enumerate(("a", "b")):
+                self.assertEqual((dataset / f"images/val/{index}/x.jpg").read_text(), expected)
+                self.assertEqual((dataset / f"labels/val/{index}/x.txt").read_text(), expected)
+            with self.assertRaisesRegex(ValueError, "运行目录"):
+                _isolated_validation_data(data, root / "images/a/run", "val")
+
+    def test_image_list_mirror_only_copies_selected_samples(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "images").mkdir()
+            (root / "labels").mkdir()
+            for name in ("selected", "other"):
+                (root / f"images/{name}.png").write_bytes(b"input")
+                (root / f"labels/{name}.txt").write_bytes(b"labels")
+            (root / "val.txt").write_text("./images/selected.png\n", encoding="utf-8")
+            data = root / "data.yaml"
+            data.write_text("val: val.txt\nnames: [cat]\n", encoding="utf-8")
+            _isolated_validation_data(data, root / "run", "val")
+            mirror = root / "run/_input/dataset"
+            self.assertEqual([p.name for p in mirror.rglob("*.png")], ["selected.png"])
+            self.assertEqual([p.name for p in mirror.rglob("*.txt")], ["selected.txt"])
 
     def test_test_split_mirror_preserves_relative_train_and_val_sources(self):
         import yaml
@@ -118,8 +181,10 @@ class RunLayoutTests(unittest.TestCase):
 
     def test_explicit_cuda_does_not_silently_use_cpu(self):
         with patch("torch.cuda.is_available", return_value=False):
-            with self.assertRaisesRegex(RuntimeError, "CUDA"):
-                resolve_device("cuda:0")
+            for device in ("cuda:0", "0", 0):
+                with self.subTest(device=device), self.assertRaisesRegex(RuntimeError, "CUDA"):
+                    resolve_device(device)
+            self.assertEqual(str(resolve_device("auto")), "cpu")
 
     def test_prepare_run_creates_only_shared_layout_files(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -157,6 +222,21 @@ class RunLayoutTests(unittest.TestCase):
             self.assertNotIn("sha256", payload)
             self.assertNotIn("parent_version_id", payload)
             self.assertNotIn("version_id", payload)
+
+    def test_export_summary_retains_verification_and_file_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model = root / "file.pt"
+            model.write_bytes(b"model")
+            artifact = {"path": str(model), "size_bytes": 5}
+            results = [
+                {"module": "compression.prune.unstructured", "status": "succeeded", "artifact": artifact},
+                {"module": "artifact.export", "status": "succeeded", "artifact": artifact, "verification": {"reload": True}},
+            ]
+            selected = dict.fromkeys((item["module"] for item in results), True)
+            summary = _build_summary({}, root, "run", selected, results, [], "now")
+            self.assertEqual(summary["multi_processing"]["verification"], {"reload": True})
+            self.assertEqual(summary["unstructured_pruning"]["metrics"]["file_size_bytes"], 5)
 
     def test_multi_processing_uses_last_transform_artifact_even_with_comparison(self):
         with tempfile.TemporaryDirectory() as tmp:

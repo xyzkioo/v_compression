@@ -6,12 +6,14 @@ import hashlib
 import importlib
 import importlib.util
 import inspect
+import math
 import os
+import statistics
 import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Optional
+from typing import Any, Callable, Mapping
 
 
 def require_torch():
@@ -24,8 +26,8 @@ def require_torch():
 
 def resolve_device(value: Any = "auto"):
     torch = require_torch()
-    text = str(value or "auto").lower()
-    if text == "auto":
+    text = "" if value is None else str(value).strip().lower()
+    if text in {"", "auto"}:
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if text.isdigit():
         text = f"cuda:{text}"
@@ -90,20 +92,15 @@ def load_model(model_config: Mapping[str, Any], *, device: Any = "auto"):
     adapter = _load_adapter(model_config.get("adapter"))
     weights = model_config.get("weights")
     if adapter is not None:
-        if hasattr(adapter, "load_model"):
-            function = adapter.load_model
-            first_name = next(iter(inspect.signature(function).parameters), "")
-            first_value = weights if first_name in {"weights", "weights_path", "path", "checkpoint"} else model_config
-            model = _call(function, first_value, device=target_device)
-        elif hasattr(adapter, "build_model"):
-            function = adapter.build_model
-            first_name = next(iter(inspect.signature(function).parameters), "")
-            first_value = weights if first_name in {"weights", "weights_path", "path", "checkpoint"} else model_config
-            model = _call(function, first_value, device=target_device)
-            if hasattr(adapter, "load_weights") and weights:
-                _call(adapter.load_weights, model, weights, device=target_device)
-        else:
+        loader = getattr(adapter, "load_model", None)
+        function = loader if loader is not None else getattr(adapter, "build_model", None)
+        if function is None:
             raise AttributeError("adapter 必须提供 load_model 或 build_model")
+        first_name = next(iter(inspect.signature(function).parameters), "")
+        first_value = weights if first_name in {"weights", "weights_path", "path", "checkpoint"} else model_config
+        model = _call(function, first_value, device=target_device)
+        if loader is None and weights and hasattr(adapter, "load_weights"):
+            _call(adapter.load_weights, model, weights, device=target_device)
         if not hasattr(model, "to"):
             raise TypeError("adapter 返回的对象不是 PyTorch 模型")
         return model.to(target_device), adapter
@@ -123,29 +120,26 @@ def load_model(model_config: Mapping[str, Any], *, device: Any = "auto"):
         payload = torch.load(path, map_location=target_device, weights_only=False)
     except TypeError:  # torch < 2.0
         payload = torch.load(path, map_location=target_device)
-    force_factory = bool(model_config.get("force_factory")) and bool(model_config.get("factory"))
-    if isinstance(payload, torch.nn.Module):
-        if not force_factory:
-            return payload.to(target_device), None
-        model = load_factory(str(model_config["factory"]), model_config)
-        model.load_state_dict(payload.state_dict(), strict=bool(model_config.get("strict", True)))
-        return model.to(target_device), None
+    factory = model_config.get("factory")
     if isinstance(payload, Mapping):
         for key in ("model", "ema", "module"):
             candidate = payload.get(key)
-            if isinstance(candidate, torch.nn.Module) and not force_factory:
-                return candidate.to(target_device), None
-        state_dict = payload.get("state_dict", payload)
-        if force_factory and isinstance(payload.get("model"), torch.nn.Module):
-            state_dict = payload["model"].state_dict()
-        if isinstance(state_dict, Mapping):
-            factory = model_config.get("factory")
-            if not factory:
-                raise ValueError("权重是 state_dict，但 model.factory 未提供模型构造函数")
-            model = load_factory(str(factory), model_config)
-            model.load_state_dict(state_dict, strict=bool(model_config.get("strict", True)))
-            return model.to(target_device), None
-    raise TypeError(f"无法从 {path} 恢复 PyTorch 模型；支持 nn.Module 或 state_dict")
+            if isinstance(candidate, torch.nn.Module):
+                payload = candidate
+                break
+        else:
+            payload = payload.get("state_dict", payload)
+    if isinstance(payload, torch.nn.Module):
+        if not (factory and model_config.get("force_factory")):
+            return payload.to(target_device), None
+        payload = payload.state_dict()
+    if not isinstance(payload, Mapping):
+        raise TypeError(f"无法从 {path} 恢复 PyTorch 模型；支持 nn.Module 或 state_dict")
+    if not factory:
+        raise ValueError("权重是 state_dict，但 model.factory 未提供模型构造函数")
+    model = load_factory(str(factory), model_config)
+    model.load_state_dict(payload, strict=bool(model_config.get("strict", True)))
+    return model.to(target_device), None
 
 
 def load_factory(spec: str, config: Mapping[str, Any] | None = None) -> Any:
@@ -275,10 +269,14 @@ def evaluate_classification(model: Any, loader: Any, *, device: Any = "auto") ->
             loss_sum += float(loss.item()) * labels.shape[0]
             total += int(labels.shape[0])
             correct += int((logits.argmax(dim=1) == labels).sum().item())
+    if not total:
+        raise ValueError("分类验证集没有可用样本")
+    if not math.isfinite(loss_sum):
+        raise ValueError("分类验证损失不是有限数值")
     return {
         "status": "succeeded",
-        "accuracy": correct / total if total else None,
-        "loss": loss_sum / total if total else None,
+        "accuracy": correct / total,
+        "loss": loss_sum / total,
         "samples": total,
     }
 
@@ -304,8 +302,10 @@ def benchmark_model_call(model: Any, config: Mapping[str, Any], *, device: Any =
         return {"status": "skipped", "reason": "benchmark.input_size 不是 [height, width]"}
     batch_size = int(values.get("batch_size", 1))
     channels = int(values.get("input_channels", 3))
-    warmup = max(0, int(values.get("warmup", 2)))
-    repeats = max(1, int(values.get("repeats", 10)))
+    warmup = int(values.get("warmup", 2))
+    repeats = int(values.get("repeats", 10))
+    if warmup < 0 or repeats < 1:
+        raise ValueError("分类测速需要 warmup >= 0 且 repeats >= 1")
     target_device = resolve_device(device)
     model.eval()
     try:
@@ -324,9 +324,8 @@ def benchmark_model_call(model: Any, config: Mapping[str, Any], *, device: Any =
                 durations.append((time.perf_counter() - start) * 1000.0)
     except Exception as exc:  # noqa: BLE001 - 输入签名由 adapter 决定
         return {"status": "skipped", "reason": f"合成输入不适用：{type(exc).__name__}: {exc}"}
-    ordered = sorted(durations)
-    p50 = ordered[(len(ordered) - 1) * 50 // 100]
-    p95 = ordered[(len(ordered) - 1) * 95 // 100]
+    p50 = statistics.median(durations)
+    p95 = sorted(durations)[math.ceil(repeats * 0.95) - 1]
     return {"status": "succeeded", "latency_mean_ms": sum(durations) / len(durations), "latency_p50_ms": p50, "latency_p95_ms": p95, "warmup": warmup, "repeats": repeats, "device": str(target_device)}
 
 

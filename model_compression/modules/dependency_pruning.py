@@ -31,7 +31,6 @@ def _structured_section(config: Mapping[str, Any]) -> Mapping[str, Any]:
 
 def _input_size(config: Mapping[str, Any]) -> int:
     section = _structured_section(config)
-    section = section if isinstance(section, Mapping) else {}
     value = section.get("pruning_input_size")
     if value is None:
         value = config.get("dataset", {}).get("input_size", 640)
@@ -47,7 +46,7 @@ def _protected_stages(section: Mapping[str, Any]) -> set[int]:
     return set(values)
 
 
-def _stage_candidates(model: Any) -> list[tuple[int, Any]]:
+def _stage_candidates(model: Any, *, include_block_outputs: bool = False) -> list[tuple[int, Any]]:
     """Return top-level stage-output convolutions suitable for YOLO pruning."""
 
     try:
@@ -59,17 +58,20 @@ def _stage_candidates(model: Any) -> list[tuple[int, Any]]:
     if layers is None:
         raise ValueError("当前检测模型没有 Sequential 网络，无法建立依赖剪枝图。")
     candidates: list[tuple[int, Any]] = []
-    # Top-level Conv blocks are the channel boundaries between YOLO stages.
-    # Internal C2f/C3 blocks are deliberately left to the dependency graph as
-    # downstream dependants; choosing all of them would over-prune branches.
+    output_blocks = ()
+    if include_block_outputs:
+        from ultralytics.nn.modules import C2f, C2PSA, SPPF
+
+        output_blocks = (C2f, C2PSA, SPPF)
     for index, block in enumerate(layers):
-        conv = getattr(block, "conv", None)
+        output = block.cv2 if isinstance(block, output_blocks) else block
+        conv = getattr(output, "conv", None)
         if not isinstance(conv, torch.nn.Conv2d):
             continue
         if index == 0 or conv.groups != 1 or conv.out_channels < 16:
             continue
         candidates.append((index, conv))
-    if not candidates:
+    if not candidates and not include_block_outputs:
         raise ValueError("没有找到可用于依赖感知结构化剪枝的 YOLO 阶段卷积。")
     return candidates
 
@@ -82,6 +84,7 @@ def prune_detector_dependency_aware(
     method: str = "torch_pruning",
     calibrate: Callable[[Any, str], None] | None = None,
     selected_stages: set[int] | None = None,
+    stage_channels: Mapping[int, int] | None = None,
     target_names: list[str] | None = None,
     example_forward: Callable[[Any], Any] | None = None,
 ) -> tuple[Any, dict[str, Any]]:
@@ -104,8 +107,7 @@ def prune_detector_dependency_aware(
         ) from exc
 
     section = _structured_section(config)
-    section = dict(section) if isinstance(section, Mapping) else {}
-    ratio = float(section.get("channel_sparsity", section.get("pruning_ratio", 0.10)))
+    ratio = 0.0 if stage_channels is not None else float(section.get("channel_sparsity", section.get("pruning_ratio", 0.10)))
     if not 0.0 <= ratio < 1.0:
         raise ValueError("结构化通道稀疏率必须在 [0, 1) 范围内。")
     round_to = int(section.get("channel_round", 8))
@@ -145,7 +147,7 @@ def prune_detector_dependency_aware(
     elif method == "lamp":
         importance = tp.importance.LAMPImportance(p=norm)
     if target_names is None:
-        candidates = _stage_candidates(model)
+        candidates = _stage_candidates(model, include_block_outputs=stage_channels is not None)
     else:
         candidates = []
         for index, name in enumerate(target_names):
@@ -161,11 +163,10 @@ def prune_detector_dependency_aware(
         raise ValueError(
             "stage_selection 可选 all、front_to_back、first、deepest、last 或 back_to_front。"
         )
-    if selected_stages is not None:
-        candidates = [(index, layer) for index, layer in candidates if index in selected_stages]
-    else:
-        excluded = _protected_stages(section)
-        candidates = [(index, layer) for index, layer in candidates if index not in excluded]
+    protected = _protected_stages(section)
+    selected = stage_channels if stage_channels is not None else selected_stages
+    candidates = [(index, layer) for index, layer in candidates
+                  if index not in protected and (selected is None or index in selected)]
     candidates = candidates[:max_layers]
     # Use deterministic application order; rebuild dependencies after each edit.
     if reverse_selection:
@@ -235,7 +236,12 @@ def prune_detector_dependency_aware(
                 })
                 continue
 
-            requested = allocations.get(layer_index, 0) if method == "lamp" else int(current_channels * ratio)
+            if stage_channels is not None:
+                requested = stage_channels[layer_index]
+            elif method == "lamp":
+                requested = allocations.get(layer_index, 0)
+            else:
+                requested = int(current_channels * ratio)
             if requested <= 0:
                 records.append({
                     "layer_index": layer_index,
@@ -279,11 +285,10 @@ def prune_detector_dependency_aware(
             # DependencyGraph keeps traced tensors alive; release them before the next trace.
             del scores, group, graph
 
-    del example_inputs
     model.zero_grad(set_to_none=True)
     model.requires_grad_(False)
     target_params = _parameter_count(model)
-    if (method != "torch_pruning" or target_names is not None) and target_params >= source_params:
+    if target_params >= source_params:
         raise ValueError("没有实际删减参数；请检查通道比例、对齐数和受保护的阶段。")
     if target_names is not None:
         for record in records:

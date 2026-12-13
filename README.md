@@ -1,4 +1,4 @@
-# v_compression 1.0.4
+# v_compression 1.0.6
 
 模型压缩项目，用于模型基线评估、量化、剪枝与知识蒸馏实验。
 
@@ -6,7 +6,7 @@
 
 从 [GitHub Releases](https://github.com/xyzkioo/v_compression/releases) 下载对应平台的安装包。
 
-- Windows x64 双击 setup.exe，安装后从开始菜单打开 v_compression。模型输入和用户数据分别位于安装目录下的 `inputs` 和 `user-data`。
+- Windows x64 双击 setup.exe，安装后从开始菜单直接打开 v_compression。启动失败时可查看安装目录下的 `user-data/logs/desktop.log`。模型输入和用户数据分别位于安装目录下的 `inputs` 和 `user-data`。
 - Ubuntu amd64 用 `sudo apt install ./v-compression_1.0.4_amd64.deb` 安装，从应用菜单打开 v_compression。用户数据默认位于 `~/.local/share/v_compression`，也遵循 `XDG_DATA_HOME`。模型任务使用在设置里选择的 Python 环境。
 
 构建时先运行 `python packaging/build_app.py`。Windows 再运行 `python packaging/build_windows_installer.py`（需要 Inno Setup 6）。Ubuntu 再运行 `python packaging/build_deb.py`。
@@ -41,6 +41,8 @@
 ```
 
 接口字段与相对路径规则见 [接口说明](docs/interface.md)。项目运行已包含构建后的前端文件，正常启动不需要 Node；修改前端源码后需要重新构建。
+
+检测模型需要自动选择压缩比例时，在「结构化剪枝」中勾选「智能剪枝方案选择」。它先试剪各阶段，再实测组合并给出推荐的逐层比例和整模参数降幅。
 
 ## 项目文档
 

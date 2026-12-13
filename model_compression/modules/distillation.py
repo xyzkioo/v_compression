@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
@@ -12,11 +13,15 @@ def validate_distillation_config(config: Mapping[str, Any]) -> tuple[float, floa
     values = config.get("distillation") if isinstance(config.get("distillation"), Mapping) else config
     temperature = float(values.get("temperature", values.get("T", 4.0)))
     alpha = float(values.get("alpha", 0.5))
-    if temperature <= 0:
-        raise ValueError("distillation.temperature/T 必须大于 0")
+    _validate_loss_parameters(temperature, alpha)
+    return temperature, alpha
+
+
+def _validate_loss_parameters(temperature: float, alpha: float) -> None:
+    if not math.isfinite(temperature) or temperature <= 0:
+        raise ValueError("distillation.temperature/T 必须是正的有限数值")
     if not 0 <= alpha <= 1:
         raise ValueError("distillation.alpha 必须在 [0, 1] 范围内")
-    return temperature, alpha
 
 
 def distillation_loss(
@@ -30,10 +35,9 @@ def distillation_loss(
     """返回 ``(1-alpha) * CE + alpha * T² * KL``。"""
 
     torch = require_torch()
-    if temperature <= 0:
-        raise ValueError("temperature 必须大于 0")
-    if not 0 <= alpha <= 1:
-        raise ValueError("alpha 必须在 [0, 1] 范围内")
+    _validate_loss_parameters(temperature, alpha)
+    if student_logits.shape != teacher_logits.shape:
+        raise ValueError("教师和学生的分类 logits 形状必须一致")
     ce = torch.nn.functional.cross_entropy(student_logits, labels)
     teacher_prob = torch.nn.functional.softmax(teacher_logits / temperature, dim=1)
     student_log_prob = torch.nn.functional.log_softmax(student_logits / temperature, dim=1)
@@ -62,6 +66,8 @@ def train_distillation(
     if epochs < 1:
         raise ValueError("distillation.epochs 必须至少为 1")
     learning_rate = float(section.get("learning_rate", section.get("lr", 1e-3)))
+    if not math.isfinite(learning_rate) or learning_rate <= 0:
+        raise ValueError("distillation.learning_rate 必须是正的有限数值")
     seed = section.get("seed")
     if seed is not None:
         torch.manual_seed(int(seed))
@@ -93,17 +99,22 @@ def train_distillation(
                 teacher_logits = extract_logits(teacher(inputs))
             student_logits = extract_logits(student(inputs))
             loss = distillation_loss(student_logits, teacher_logits, labels, temperature=temperature, alpha=alpha)
+            batch_loss = float(loss.item())
+            if not math.isfinite(batch_loss):
+                raise ValueError(f"第 {epoch} 轮蒸馏损失不是有限数值，停止训练")
             loss.backward()
             optimizer.step()
             count = int(labels.shape[0])
-            loss_sum += float(loss.item()) * count
+            loss_sum += batch_loss * count
             samples += count
-        validation = evaluate_classification(student, val_loader, device=target_device) if val_loader is not None else {"status": "skipped"}
-        row = {"epoch": epoch, "train_loss": loss_sum / samples if samples else None, "validation": validation}
+        if not samples:
+            raise ValueError(f"第 {epoch} 轮蒸馏没有训练样本")
+        validation = evaluate_classification(student, val_loader, device=target_device)
+        row = {"epoch": epoch, "train_loss": loss_sum / samples, "validation": validation}
         history.append(row)
         if on_epoch:
             on_epoch(row)
-        accuracy = validation.get("accuracy") if isinstance(validation, Mapping) else None
+        accuracy = validation.get("accuracy")
         if output:
             save_model({"model": student, "epoch": epoch, "history": history}, output / "last.pt")
         if accuracy is not None and (best_accuracy is None or float(accuracy) > best_accuracy):
@@ -118,8 +129,8 @@ def train_distillation(
         "best_accuracy": best_accuracy,
         "best_epoch": best_epoch,
         "history": history,
-        "best_checkpoint": str(output / "best.pt") if output and (output / "best.pt").exists() else None,
-        "last_checkpoint": str(output / "last.pt") if output and (output / "last.pt").exists() else None,
+        "best_checkpoint": str(output / "best.pt") if output and best_epoch is not None else None,
+        "last_checkpoint": str(output / "last.pt") if output else None,
     }
 
 

@@ -7,7 +7,6 @@ import argparse
 import shutil
 import sys
 import tempfile
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -17,34 +16,20 @@ if __package__ in (None, ""):
     # model_compression.modules 与其他子项目的 ``modules`` 重名。
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-try:  # 支持 ``python model_compression/run_model_compression.py``
-    from .core.config import apply_python_paths, load_config
-    from .core.model_runtime import (
-        build_dataloaders,
-        benchmark_model_call,
-        evaluate_classification,
-        load_model,
-        parameter_metrics,
-        save_model,
-        resolve_device,
-    )
-    from .core.module_selection import COMPRESSION_MODULES, resolve_compression_modules
-    from .core.metrics import compare_to_baseline
-    from .core.provenance import artifact_info, environment_info
-    from .core.run_manager import prepare_run_directory, write_json
-    from .modules.distillation import train_distillation
-    from .modules.pruning import prune_unstructured
-    from .modules.quantization import quantize_dynamic_int8
-except ImportError:  # pragma: no cover - compatibility with unusual launchers
-    from model_compression.core.config import apply_python_paths, load_config
-    from model_compression.core.model_runtime import benchmark_model_call, build_dataloaders, evaluate_classification, load_model, parameter_metrics, save_model, resolve_device
-    from model_compression.core.module_selection import COMPRESSION_MODULES, resolve_compression_modules
-    from model_compression.core.metrics import compare_to_baseline
-    from model_compression.core.provenance import artifact_info, environment_info
-    from model_compression.core.run_manager import prepare_run_directory, write_json
-    from model_compression.modules.distillation import train_distillation
-    from model_compression.modules.pruning import prune_unstructured
-    from model_compression.modules.quantization import quantize_dynamic_int8
+from model_compression.core.config import apply_python_paths, load_config
+from model_compression.core.metrics import compare_to_baseline
+from model_compression.core.model_runtime import (
+    benchmark_model_call, build_dataloaders, evaluate_classification, load_model,
+    parameter_metrics, resolve_device, save_model,
+)
+from model_compression.core.module_selection import (
+    COMPRESSION_MODULES, resolve_compression_modules, standalone_detection_distillation,
+)
+from model_compression.core.provenance import artifact_info, environment_info
+from model_compression.core.run_manager import prepare_run_directory, write_json
+from model_compression.modules.distillation import train_distillation
+from model_compression.modules.pruning import prune_unstructured
+from model_compression.modules.quantization import quantize_dynamic_int8
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -109,9 +94,7 @@ def _safe_name(value: Any, fallback: str) -> str:
     return "".join(char if char.isalnum() or char in "-_." else "_" for char in text) or fallback
 
 
-def _write_effective_config(config: Mapping[str, Any], run_dir: Path | None) -> None:
-    if run_dir is None:
-        return
+def _write_effective_config(config: Mapping[str, Any], run_dir: Path) -> None:
     write_json(run_dir / "effective_config.json", {key: value for key, value in config.items() if not key.startswith("_")})
 
 
@@ -212,12 +195,6 @@ def _version_device(state: _RunState, version_id: str, config: Mapping[str, Any]
     return _section(config, "model").get("device", "auto")
 
 
-def _result_path(run_dir: Path, filename: str) -> Path:
-    target = run_dir / filename
-    target.parent.mkdir(parents=True, exist_ok=True)
-    return target
-
-
 def _artifact_path(run_dir: Path, relative: str) -> Path:
     """Return an immutable artifact path, avoiding silent overwrite on reruns."""
     target = run_dir / relative
@@ -247,34 +224,22 @@ def _run_baseline(config: Mapping[str, Any], state: _RunState, run_dir: Path, ru
     metrics = parameter_metrics(model)
     evaluation = evaluate_classification(model, val_loader, device=model_device)
     metrics.update({f"evaluation_{key}": value for key, value in evaluation.items()})
-    try:
-        metrics["model_file_size_bytes"] = artifact_info(model_config["weights"])["size_bytes"]
-    except (KeyError, FileNotFoundError):
-        metrics["model_file_size_bytes"] = None
     metrics.update({f"benchmark_{key}": value for key, value in benchmark_model_call(model, runtime, device=model_device).items()})
-    result = {"module": "baseline.evaluate", "status": "succeeded", "metrics": metrics}
-    try:
-        result["artifact"] = artifact_info(model_config["weights"])
-    except (KeyError, FileNotFoundError):
-        pass
-    if not state.head_version_id:
+    if current_id:
+        version = state.versions[current_id]
+    else:
         version = state.add_version(
             name=str(model_config.get("name", "base_model")),
             artifact=str(model_config["weights"]),
             parent_version_id=None,
             run_id=run_id,
             method="baseline",
-            metadata=metrics,
         )
         state.advance(version["id"])
-        result["version_id"] = version["id"]
-    else:
-        current_id = state.head_version_id
-        current = state.versions.get(current_id)
-        if isinstance(current, dict):
-            current.setdefault("metadata", {}).update(metrics)
-            result["version_id"] = current_id
-    return result
+    metrics["model_file_size_bytes"] = version["artifact"]["size_bytes"]
+    state.versions[version["id"]]["metadata"].update(metrics)
+    return {"module": "baseline.evaluate", "status": "succeeded", "metrics": metrics,
+            "artifact": version["artifact"], "version_id": version["id"]}
 
 
 def _run_parameters(config: Mapping[str, Any], state: _RunState, run_dir: Path, run_id: str) -> dict[str, Any]:
@@ -282,7 +247,7 @@ def _run_parameters(config: Mapping[str, Any], state: _RunState, run_dir: Path, 
     artifact = _version_artifact(state, version_id)
     model, _ = load_model(_model_config(config, weights=artifact), device=_version_device(state, version_id, config))
     result = {"module": "model.parameters", "status": "succeeded", "version_id": version_id,
-              "artifact": artifact_info(artifact), "metrics": parameter_metrics(model)}
+              "artifact": state.versions[version_id]["artifact"], "metrics": parameter_metrics(model)}
     return result
 
 
@@ -322,8 +287,8 @@ def _run_quantize(config: Mapping[str, Any], state: _RunState, run_dir: Path, ru
     artifact = _artifact_path(run_dir, f"artifacts/quantization/{_safe_name(_section(config, 'model').get('name'), 'model')}-dynamic-int8.pt")
     save_model(transformed, artifact, adapter=None)
     record = _register_transformed(config=config, state=state, parent_id=parent_id, artifact=artifact, run_id=run_id, method="dynamic_int8", metadata=metadata)
-    result = {"module": "compression.quantize.dynamic_int8", "status": "succeeded", "version_id": record["id"], "parent_version_id": parent_id, "artifact": artifact_info(artifact), "metadata": metadata}
-    return result
+    return {"module": "compression.quantize.dynamic_int8", "status": "succeeded", "version_id": record["id"],
+            "parent_version_id": parent_id, "artifact": record["artifact"], "metadata": metadata}
 
 
 def _run_prune(config: Mapping[str, Any], state: _RunState, run_dir: Path, run_id: str) -> dict[str, Any]:
@@ -337,8 +302,8 @@ def _run_prune(config: Mapping[str, Any], state: _RunState, run_dir: Path, run_i
     artifact = _artifact_path(run_dir, f"artifacts/unstructured_pruning/{_safe_name(_section(config, 'model').get('name'), 'model')}-unstructured-l1.pt")
     save_model(transformed, artifact, adapter=adapter)
     record = _register_transformed(config=config, state=state, parent_id=parent_id, artifact=artifact, run_id=run_id, method="unstructured_l1", metadata=metadata)
-    result = {"module": "compression.prune.unstructured", "status": "succeeded", "version_id": record["id"], "parent_version_id": parent_id, "artifact": artifact_info(artifact), "metadata": metadata}
-    return result
+    return {"module": "compression.prune.unstructured", "status": "succeeded", "version_id": record["id"],
+            "parent_version_id": parent_id, "artifact": record["artifact"], "metadata": metadata}
 
 
 def _run_structured_prune(config: Mapping[str, Any], state: _RunState, run_dir: Path, run_id: str) -> dict[str, Any]:
@@ -415,7 +380,7 @@ def _run_distillation(config: Mapping[str, Any], state: _RunState, run_dir: Path
         "status": "succeeded",
         "version_id": record["id"],
         "parent_version_id": parent_id,
-        "artifact": artifact_info(checkpoint),
+        "artifact": record["artifact"],
         "training": training,
     }
     return result
@@ -423,6 +388,8 @@ def _run_distillation(config: Mapping[str, Any], state: _RunState, run_dir: Path
 
 def _run_comparison(state: _RunState) -> dict[str, Any]:
     versions = state.lineage()
+    if not versions:
+        raise ValueError("当前运行没有可对比的模型版本")
     rows = []
     baseline_row: dict[str, Any] | None = None
     for version in versions:
@@ -488,7 +455,7 @@ _SUMMARY_CATEGORIES = {
 
 _PARAMETER_KEYS = {
     "parameter_count", "trainable_parameter_count", "zero_parameter_count",
-    "pruned_parameter_count", "requested_sparsity", "actual_sparsity",
+    "prunable_parameter_count", "pruned_parameter_count", "requested_sparsity", "actual_sparsity",
     "sparsity", "structured_method", "target_scale", "architecture_yaml",
     "finetune_epochs", "finetune", "temperature", "alpha", "epochs",
     "best_epoch", "teacher_weights", "student_weights", "method",
@@ -528,7 +495,8 @@ def _summary_result(module_id: str, result: Mapping[str, Any], run_dir: Path) ->
                 continue
             rows.append({key: value for key, value in row.items()
                          if key not in {"version_id", "parent_version_id"}})
-        return {"status": str(result.get("status", "unknown")), "metrics": {"rows": rows}}
+        return {"status": str(result.get("status", "unknown")), "metrics": {"rows": rows},
+                **{key: result[key] for key in ("reason", "error") if key in result}}
     category = _SUMMARY_CATEGORIES.get(module_id)
     if category is None:
         return {"status": str(result.get("status", "unknown")), "module": module_id,
@@ -559,14 +527,11 @@ def _summary_result(module_id: str, result: Mapping[str, Any], run_dir: Path) ->
             parameters[text] = _normalize_summary_value(value, run_dir, text)
         else:
             metrics[text] = _normalize_summary_value(value, run_dir, text)
-    if parameters:
-        record["parameters"] = parameters
-    if metrics:
-        record["metrics"] = metrics
     artifact = result.get("artifact")
     if isinstance(artifact, Mapping) and artifact.get("path"):
         record["artifact"] = _relative_path(run_dir, artifact["path"])
-        metrics.setdefault("file_size_bytes", artifact.get("size_bytes"))
+        if artifact.get("size_bytes") is not None:
+            metrics.setdefault("file_size_bytes", artifact["size_bytes"])
     elif isinstance(artifact, (str, Path)):
         record["artifact"] = _relative_path(run_dir, artifact)
     if result.get("verification") is not None:
@@ -575,8 +540,8 @@ def _summary_result(module_id: str, result: Mapping[str, Any], run_dir: Path) ->
         record["reason"] = result["reason"]
     if result.get("error"):
         record["error"] = result["error"]
-    record.setdefault("parameters", {})
-    record.setdefault("metrics", {})
+    record["parameters"] = parameters
+    record["metrics"] = metrics
     return record
 
 
@@ -589,7 +554,7 @@ def _build_summary(config: Mapping[str, Any], run_dir: Path, run_id: str,
         "run_id": run_id,
         "started_at": started_at,
         "finished_at": datetime.now(timezone.utc).isoformat(),
-        "status": "failed" if failures else "succeeded",
+        "status": "failed" if failures else "succeeded" if results else "skipped",
         "model": {
             "name": model.get("name", "model"),
             "task": model.get("task", "classify"),
@@ -648,6 +613,8 @@ def _build_summary(config: Mapping[str, Any], run_dir: Path, run_id: str,
             "parameters": {"steps": [item["module"] for item in processing_items]},
             "metrics": {"final_stage": final.get("module")},
         }
+        if "verification" in final:
+            multi["verification"] = final["verification"]
         try:
             if not final_artifact:
                 raise ValueError(f"最终阶段 {final['module']} 未记录产物")
@@ -726,25 +693,18 @@ def main() -> int:
         config["dataset"] = dataset
     apply_python_paths(config)
     selected = resolve_compression_modules(config, only=args.only, enable=args.enable, disable=args.disable)
-    from model_compression.core.module_selection import standalone_detection_distillation
-    distillation_only = (_section(config, 'model').get('task') == 'detect'
-                         and standalone_detection_distillation(selected))
-    config = dict(config)
-    config["modules"] = dict(selected)
-    if selected.get("compression.prune.structured") and _section(config, "model").get("task") == "detect":
+    from model_compression.core.detection import is_detection, run_detection_operation
+    detection = is_detection(config)
+    distillation_only = detection and standalone_detection_distillation(selected)
+    config["modules"] = selected
+    if selected["compression.prune.structured"] and detection:
         from model_compression.core.detection import _warn_structured_memory
         _warn_structured_memory(config)
     run_dir = prepare_run_directory(config, args.run_dir)
-    if run_dir is None:
-        run_dir = Path(_section(config, "project").get("root", Path.cwd())) / "model_compression" / "runs" / "adhoc"
-        run_dir.mkdir(parents=True, exist_ok=True)
-        for category in ("structured_pruning", "unstructured_pruning", "distillation", "quantization", "multi_processing"):
-            (run_dir / "artifacts" / category).mkdir(parents=True, exist_ok=True)
     _write_effective_config(config, run_dir)
     state = _RunState()
-    config = dict(config)
     started_at = datetime.now(timezone.utc).isoformat()
-    run_id = str(run_dir.name or uuid.uuid4().hex[:8])
+    run_id = run_dir.name
     results: list[dict[str, Any]] = []
     failures: list[str] = []
     failed_dependencies: set[str] = set()
@@ -780,8 +740,7 @@ def main() -> int:
             continue
         try:
             print(f"[{module_id}] 开始", flush=True)
-            from model_compression.core.detection import is_detection, run_detection_operation
-            if is_detection(config) and module_id != "comparison.report":
+            if detection and module_id != "comparison.report":
                 result = run_detection_operation(module_id, config, state, run_dir, run_id)
             else:
                 result = function()
@@ -800,7 +759,7 @@ def main() -> int:
             results.append(failed_result)
             print(f"[{module_id}] 失败：{message}")
     summary = _build_summary(config, run_dir, run_id, selected, results, failures, started_at)
-    write_json(_result_path(run_dir, "summary.json"), summary)
+    write_json(run_dir / "summary.json", summary)
     print(f"本次运行目录：{run_dir.resolve()}")
     return 1 if summary["status"] == "failed" else 0
 

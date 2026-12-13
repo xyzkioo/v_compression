@@ -1,5 +1,4 @@
 """Executed by a relocated independent source project: exercise its real HTTP/UI task boundary."""
-import hashlib
 import json
 import os
 import threading

@@ -11,6 +11,28 @@ from vtools_runtime.component import execute_request, normalize_request
 
 
 class ProcessingModeTests(unittest.TestCase):
+    def test_zero_exit_requires_a_matching_summary(self):
+        for status, expected in ((None, 'failed'), ('failed', 'failed'), ('skipped', 'skipped')):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                config = root / 'config.yaml'
+                config.write_text('project: {}', encoding='utf-8')
+                def worker(_component, _request, _snapshot, job, *args, value=status):
+                    artifacts = job / 'artifacts'
+                    artifacts.mkdir()
+                    if value:
+                        (artifacts / 'summary.json').write_text(json.dumps({'status': value}), encoding='utf-8')
+                    return 0
+
+                with patch('vtools_runtime.component._run_worker', side_effect=worker):
+                    result = execute_request('model_compression', {
+                        'schema_version': 1, 'component': 'model_compression',
+                        'config': str(config), 'run_dir': str(root / 'run'),
+                    })
+                self.assertEqual(result['status'], expected)
+                self.assertEqual(result['exit_code'], 0 if expected == 'skipped' else 2)
+                self.assertEqual(result['backend_exit_code'], 0)
+
     def test_worker_exit_before_summary_preserves_failed_stage(self):
         def interrupted_worker(_component, _request, _snapshot, root, _result, stdout, _stderr, _stream_logs):
             run_dir = root / "artifacts"
@@ -105,7 +127,15 @@ class ProcessingModeTests(unittest.TestCase):
                 normalize_request('model_compression', request, Path.cwd())
 
     def test_method_failure_preserves_independent_results_and_runs_the_next_method(self):
-        with tempfile.TemporaryDirectory() as directory, patch('vtools_runtime.component._run_worker', side_effect=[2, 0]) as worker:
+        def run_method(_component, request, _snapshot, job, *args):
+            if request['options']['structured_method'] == 'bn_gamma':
+                return 2
+            (job / 'artifacts/_input').mkdir(parents=True)
+            (job / 'artifacts/_input/source.jpg').write_bytes(b'input')
+            (job / 'artifacts/summary.json').write_text('{"status":"succeeded"}', encoding='utf-8')
+            return 0
+
+        with tempfile.TemporaryDirectory() as directory, patch('vtools_runtime.component._run_worker', side_effect=run_method) as worker:
             root = Path(directory).resolve()
             config_dir = root / 'source'
             config_dir.mkdir()
@@ -123,6 +153,7 @@ class ProcessingModeTests(unittest.TestCase):
             self.assertEqual(result['status'], 'failed')
             self.assertEqual([entry['status'] for entry in batch['methods']], ['failed', 'succeeded'])
             self.assertEqual(worker.call_count, 2)
+            self.assertFalse(any('_input' in item['path'] for item in result['artifacts']))
             for entry in batch['methods']:
                 saved_request = json.loads((artifacts / entry['method'] / 'request.json').read_text(encoding='utf-8'))
                 self.assertEqual(saved_request['inputs'], requests['inputs'])

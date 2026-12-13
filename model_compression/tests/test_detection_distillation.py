@@ -148,7 +148,7 @@ class DetectionDistillationTests(unittest.TestCase):
                     return student
                 return saved.get(path, student)
             state = types.SimpleNamespace(current=lambda *_args: (None, None),
-                                          add_version=unittest.mock.Mock(return_value={'id': 'version'}),
+                                          add_version=unittest.mock.Mock(return_value={'id': 'version', 'artifact': {'path': str(final)}}),
                                           advance=unittest.mock.Mock())
             config = {'dataset': {'data': str(data)}, 'distillation': {
                 'teacher_weights': str(teacher_path), 'student_weights': str(student_path), 'imgsz': 64}}
@@ -164,6 +164,7 @@ class DetectionDistillationTests(unittest.TestCase):
             self.assertEqual(train.call_args.kwargs['student_weights'], initial_path)
             self.assertEqual(state.add_version.call_args_list[0].kwargs['artifact'], initial_path)
             self.assertTrue(result['metadata']['student_initialization']['adapted'])
+            self.assertEqual(result['artifact'], {'path': str(final)})
             self.assertEqual(student_path.read_bytes(), b'student')
 
     def test_workbench_request_reaches_effective_backend_config(self):
@@ -222,6 +223,10 @@ class DetectionDistillationTests(unittest.TestCase):
             self.assertFalse(list(mirror.rglob("*.npy")))
             (mirror / "labels/train/labels.cache").write_bytes(b"new cache")
             self.assertEqual((root / "labels/train/labels.cache").read_bytes(), b"existing label cache")
+            (mirror / "images/train/image.jpg").write_bytes(b"repaired")
+            (mirror / "labels/train/image.txt").write_text("updated")
+            self.assertEqual((root / "images/train/image.jpg").read_bytes(), b"image bytes")
+            self.assertEqual((root / "labels/train/image.txt").read_text(), "0 .5 .5 .2 .2\n")
             self.assertEqual(config.read_bytes(), original)
 
     def test_teacher_student_class_mismatch_is_rejected(self):
